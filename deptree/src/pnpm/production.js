@@ -94,6 +94,12 @@ function satisfactionEdges(lockfile, rule, fromRoot) {
   return edges
 }
 
+// By snapshot, the aliases --prod does not walk; pnpm 12 before 12.7.0 walks them all.
+export function unwalkedEdges(lockfile, { pnpm, major, resolvePeersFromWorkspaceRoot }) {
+  const rule = ruleOf(pnpm, major)
+  return rule === undefined || rule.refused ? new Map() : satisfactionEdges(lockfile, rule, resolvePeersFromWorkspaceRoot)
+}
+
 // Each snapshot `edges` names, without those of its edges `drop` takes.
 function without(packages, edges, drop) {
   const kept = { ...packages }

@@ -194,7 +194,7 @@ export interface PnpmInstalled {
   repository: string | PackageRepository | undefined;
   homepage: string | undefined;
   bugs: string | PackageBugs | undefined;
-  /** Whether devDependencies alone reach it, so `--prod` would leave it out */
+  /** Whether `--prod` would leave it out; hoisted, by name and version */
   dev: boolean;
   /** Whether optional dependencies alone reach it, as the lockfile records */
   optional: boolean;
