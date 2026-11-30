@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { cpuUsage } from 'node:process'
 import { describe, it } from 'node:test'
 import * as csstree from 'css-tree'
 import { minifySync } from 'oxc-minify'
-import { format } from '../pretty.js'
+import { format, layoutBlankLines } from '../pretty.js'
 import { sameCode } from '../src/pretty.js'
 
 // Milliseconds of CPU spent since `start`: what the work cost, which a
@@ -301,5 +302,43 @@ describe('format', () => {
       assert.ok('code' in formatted, file)
       assert.ok(formatted.code.split('\n').length > 50, file)
     }
+  })
+})
+
+describe('layoutBlankLines', () => {
+  it('numbers a copy\'s blank lines that are its layout alone, from zero', async () => {
+    const { code } = await format('function h(){f.y("/a/b",{a:true})\n\nreturn 1}\n\nh()', 'js')
+    assert.equal(code, 'function h() {\n  f.y("/a/b", { a: true });\n\n  return 1;\n}\n\nh();\n')
+    assert.deepEqual(await layoutBlankLines(code, 'js'), [2, 5])
+    assert.deepEqual(await layoutBlankLines('a();\nb();\n', 'js'), [], 'none')
+    assert.deepEqual(await layoutBlankLines('a();\n  \t\nb();\n', 'js'), [1], 'blanks alone on it')
+  })
+
+  it('leaves out those a template, a string, JSX text or a comment reads', async () => {
+    assert.deepEqual(await layoutBlankLines('const s = `a\n\nb`;\n\nconst t = 1;\n/*\n\n*/\nx();\n', 'js'), [3], 'a template\'s and a comment\'s')
+    assert.deepEqual(await layoutBlankLines('const s = `a\n\n${b}`;\n\nx();\n', 'js'), [3], 'past a substitution')
+    assert.deepEqual(await layoutBlankLines('const e = <p title="x\n\ny">\n  a\n\n  <b />\n</p>;\n\nexport default e;\n', 'jsx'), [7], 'a JSX string\'s and its text\'s')
+    assert.deepEqual(await layoutBlankLines('type T = `a\n\nb`;\n\nexport type U = 1;\n', 'ts'), [3], 'a template literal type\'s')
+    assert.deepEqual(await layoutBlankLines('a {\n  b: c;\n}\n\n/* x\n\ny */\nd {\n  e: f;\n}\n', 'css'), [3], 'a style sheet\'s comment\'s')
+    assert.deepEqual(await layoutBlankLines('{\n  "a": 1,\n\n  "b": 2\n}\n', 'json'), [2], 'JSON\'s')
+  })
+
+  it('reads JSON and CSS without oxc\'s peers, as format() does', () => {
+    // A node where neither oxc-parser nor oxc-minify can be found.
+    const script = `import { registerHooks } from 'node:module'
+registerHooks({ resolve(specifier, context, next) {
+  if (/^oxc-(?:parser|minify)$/u.test(specifier)) throw Object.assign(new Error('missing'), { code: 'MODULE_NOT_FOUND' })
+  return next(specifier, context)
+} })
+const { layoutBlankLines } = await import(${JSON.stringify(new URL('../pretty.js', import.meta.url).href)})
+const lines = await Promise.all([['{\\n  "a": 1,\\n\\n  "b": 2\\n}\\n', 'json'], ['a {\\n  b: c;\\n}\\n\\nd {\\n  e: f;\\n}\\n', 'css']].map(([code, extension]) => layoutBlankLines(code, extension)))
+console.log(JSON.stringify(lines))`
+    assert.deepEqual(JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' })), [[2], [3]])
+  })
+
+  it('numbers none where the copy without them reads otherwise, or can\'t be read', async () => {
+    assert.deepEqual(await layoutBlankLines(':root {\n  --x: {\n\n    a: b;\n  };\n}\n\na {\n  b: c;\n}\n', 'css'), [], 'a custom property\'s value, as written')
+    assert.deepEqual(await layoutBlankLines('let = ;\n\nx;\n', 'js'), [], 'a script that doesn\'t parse')
+    assert.deepEqual(await layoutBlankLines('a\n\nb\n', 'md'), [], 'a kind format() doesn\'t take')
   })
 })
