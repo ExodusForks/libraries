@@ -1,6 +1,6 @@
 {
   "name": "@preventive/deptree",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "description": "In-memory dependency tree, as a package manager installs it",
   "type": "module",
   "exports": {
