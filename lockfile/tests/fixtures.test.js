@@ -9,10 +9,11 @@ import { flagsOf, npmFlags } from './flags.js'
 // by pnpm 11 and 12 once more with a config dependency, and under pnpm 12
 // the package manager pinned, which lead the file with an env document;
 // by pnpm 12 for a bare project given a config dependency and nothing
-// installed, which leaves the env document alone; and by pnpm 9 and 12 for
+// installed, which leaves the env document alone; by pnpm 9 and 12 for
 // a small project whose manifests a pnpmfile and a package extension
-// rewrite. scripts/record-pnpm.js builds them; its header says what is in
-// them.
+// rewrite; and by pnpm 12.25.1 for one of directories with parentheses in
+// their paths. scripts/record-pnpm.js builds them; its header says what is
+// in them.
 
 const FIXTURES = new URL('fixtures/', import.meta.url)
 const read = (name) => parsePnpmLockfile(readFileSync(new URL(`${name}.yaml`, FIXTURES), 'utf8'))
@@ -315,9 +316,17 @@ describe('what rewrote the manifests, as pnpm 9 and 12 record it', () => {
   })
 })
 
+describe('directories with parentheses in their paths, as pnpm 12.25.1 records them', () => {
+  it('a path ending in `(` or `)` keyed with a `/` after it, peers after that, which the resolution leaves off', () => {
+    const { packages } = read('pnpm-12-parentheses').lockfile
+    assert.equal(packages['left@file:d/left(/(is-number@7.0.0)'].resolution.directory, 'd/left(')
+    assert.equal(packages['user@file:user(65435581665753bf47b3daaab03ae304)'].dependencies.tail, 'tail@file:c/t(2)/')
+  })
+})
+
 describe('how each package is depended on, as npm\'s flags say', () => {
   it('as npm works them out, pnpm\'s own `optional` among them', () => {
-    for (const name of [...VERSIONS, 'pnpm-9-hooks', 'pnpm-12-hooks']) {
+    for (const name of [...VERSIONS, 'pnpm-9-hooks', 'pnpm-12-hooks', 'pnpm-12-parentheses']) {
       const lock = read(name).lockfile
       const expected = npmFlags(lock)
       for (const [key, pkg] of Object.entries(lock.packages)) assert.deepEqual(flagsOf(pkg), expected.get(pkg), `${name} ${key}`)
