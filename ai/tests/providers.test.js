@@ -723,7 +723,7 @@ describe('buildRequestBody — provider-specific shapes', () => {
 
   it('think=false on openrouter switches off a model that reasons by default', () => {
     withProvider('openrouter', 'OPENROUTER_API_KEY', () => {
-      for (const model of ['deepseek/deepseek-v4.1-flash', 'qwen/qwen3.6-27b', 'qwen/qwen3.8-flash', 'qwen/qwen4-max', 'anthropic/claude-opus-5', 'openai/gpt-5.5', 'xiaomi/mimo-v2.6-flash']) {
+      for (const model of ['deepseek/deepseek-v4.1-flash', 'qwen/qwen3.6-27b', 'qwen/qwen3.8-flash', 'qwen/qwen4-max', 'qwen/qwen4-35b-a3b', 'anthropic/claude-opus-5', 'openai/gpt-5.5', 'xiaomi/mimo-v2.6-flash']) {
         const body = buildRequestBody(model, 1000, 'sys', messages)
         assert.deepEqual(body.reasoning, { enabled: false }, model)
         assert.equal(body.reasoning_effort, undefined, model)
@@ -1308,13 +1308,13 @@ describe('OpenAI cache writes, priced', () => {
   const responses = { usage: { input_tokens: 250_000, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 200_000 }, output_tokens: 0 } }
   const chatCompletions = { usage: { prompt_tokens: 250_000, completion_tokens: 0, prompt_tokens_details: { cache_write_tokens: 200_000 } } }
 
-  it('bills a gpt-5.6-sol write at the published $5 per Mtok — 1.25x its $4 input, not 1x', () => {
-    // 50k fresh at $4 plus 200k written at $5.
+  it('bills a gpt-5.6-sol write at the published $6.25 per Mtok — 1.25x its $5 input, not 1x', () => {
+    // 50k fresh at $5 plus 200k written at $6.25.
     for (const data of [responses, chatCompletions]) {
-      assert.equal(calculateCost('openai/gpt-5.6-sol', normalizeOneUsage(data)), 0.2 + 1)
+      assert.equal(calculateCost('openai/gpt-5.6-sol', normalizeOneUsage(data)), 0.25 + 1.25)
     }
-    // A write past the line takes the long-context tier like any input: $10.
-    assert.equal(calculateCost('openai/gpt-5.6-sol', { ...emptyUsage(), cacheWrite5m: 1_000_000 }), 10)
+    // A write past the line takes the long-context tier like any input: $12.50.
+    assert.equal(calculateCost('openai/gpt-5.6-sol', { ...emptyUsage(), cacheWrite5m: 1_000_000 }), 12.5)
   })
 
   it('bills a write on a model before GPT-5.6 as ordinary input, which is all OpenAI charges there', () => {
