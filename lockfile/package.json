@@ -1,6 +1,6 @@
 {
   "name": "@preventive/lockfile",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Strict lockfile readers for JavaScript, Rust, Python, Ruby, Swift and more",
   "type": "module",
   "exports": {
