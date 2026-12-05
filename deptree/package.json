@@ -103,6 +103,7 @@
     "src/pnpm/graph.js",
     "src/pnpm/hoist.js",
     "src/pnpm/hoisted.js",
+    "src/pnpm/hoisted12.js",
     "src/pnpm/hook.js",
     "src/pnpm/inputs.js",
     "src/pnpm/install.js",
