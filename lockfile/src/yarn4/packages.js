@@ -1,0 +1,161 @@
+import { LockfileError, at, quote } from '../error.js'
+import { checker, isVersion, isWithin, resolvePath } from '../names.js'
+import { field, mapping, orEmpty, record, text } from '../shape.js'
+import { checkDescriptor, isRange } from './descriptors.js'
+import { linkTypeOf, readResolution } from './references.js'
+import { checkIdent, checkStruct, matchStruct } from './structs.js'
+
+const FIELDS = ['version', 'resolution', 'dependencies', 'peerDependencies', 'dependenciesMeta', 'peerDependenciesMeta', 'bin', 'checksum', 'conditions', 'languageName', 'linkType']
+
+const LOCAL = '0.0.0-use.local'
+
+// yarn joins an entry's keys, unique and sorted, with ", ", and splits them at / *, */.
+function readDescriptors(key) {
+  const descriptors = key.split(/ *, */u)
+  if ([...new Set(descriptors)].sort().join(', ') !== key) throw new LockfileError('is not descriptors as yarn joins them', at('', key))
+  return descriptors
+}
+
+// yarn's cache key: its version, then `c` and the compression level unless mixed.
+export const CACHE_KEY = /^\d+(?:c\d)?$/u
+export const checkCacheKey = checker((key) => CACHE_KEY.test(key), 'a cache key: its version, and "c" and the compression level, but for mixed')
+
+// yarn 4.0 leaves out the cache key where it is the file's.
+function readChecksum(value, where, cacheKey) {
+  const slash = text(value, where).indexOf('/')
+  const [key, hash] = slash === -1 ? [cacheKey, value] : [value.slice(0, slash), value.slice(slash + 1)]
+  if (!CACHE_KEY.test(key) || !/^[\da-f]{128}$/u.test(hash)) throw new LockfileError(`${quote(value)} is not a checksum: a cache key, "/" and a sha512 in hex`, where)
+  return `${key}/${hash}`
+}
+
+function readBoolean(value, where) {
+  if (value !== 'true' && value !== 'false') throw new LockfileError(`expected true or false, found ${quote(value)}`, where)
+  return value === 'true'
+}
+
+const readFlags = (value, where, fields) => {
+  record(value, where, fields)
+  return Object.fromEntries(fields.map((name) => [name, field(value, name, where, readBoolean)]))
+}
+
+// Keyed by name or name@version, as yarn's Manifest reads them.
+const readMeta = (value, where) => mapping(value, where, (meta, here, key) => {
+  const struct = matchStruct(key)
+  if (struct !== undefined && !isVersion(struct.range)) throw new LockfileError(`${quote(key)} is neither a name nor a name and a version`, here)
+  checkIdent(struct?.name ?? key, here)
+  return readFlags(meta, here, ['built', 'optional', 'unplugged'])
+})
+
+const readPeerMeta = (value, where) => mapping(value, where, (meta, here, name) => {
+  checkIdent(name, here)
+  const { optional } = readFlags(meta, here, ['optional'])
+  if (optional === undefined) throw new LockfileError('expected optional, the one field of a peer', here)
+  return { optional }
+})
+
+// yarn keys a bin by its unscoped name.
+const readBin = (value, where) => mapping(value, where, (path, here, name) => {
+  if (!isWithin(name) || name.includes('@')) throw new LockfileError(`${quote(name)} is not the name of a bin`, here)
+  const target = text(path, here).trim() === '' ? '' : resolvePath('.', path)
+  if (path.startsWith('/') || target.startsWith('..') || !isWithin(target)) throw new LockfileError(`${quote(path)} is not a path within the package`, here)
+  return path
+})
+
+// Manifest.getConditions: os, cpu, then libc, each `field=value`, `!field=value` or several in parentheses.
+const TOKEN = /^!?(os|cpu|libc)=[\w.-]+$/u
+const ORDER = ['os', 'cpu', 'libc']
+
+function readConditions(value, where) {
+  let last = -1
+  for (const part of text(value, where).split(' & ')) {
+    const tokens = part.startsWith('(') && part.endsWith(')') ? part.slice(1, -1).split(' | ') : [part]
+    const fields = new Set(tokens.map((token) => (token === 'invalid' ? null : TOKEN.exec(token)?.[1])))
+    if (fields.has(undefined) || fields.size !== 1 || (tokens.length > 1) !== part.startsWith('(')) throw new LockfileError(`${quote(value)} is not conditions as yarn writes them`, where)
+    const [name] = fields
+    if (name === null) continue
+    const index = ORDER.indexOf(name)
+    if (index <= last) throw new LockfileError(`${quote(value)} has ${name} out of order, or twice`, where)
+    last = index
+  }
+  return value
+}
+
+const readRanges = (value, where) => mapping(value, where, (range, here, alias) => {
+  const struct = { name: checkIdent(alias, here), range: text(range, here) }
+  return checkStruct(struct, `${alias}@${range}`, here, 'descriptor').range
+})
+
+// yarn reads a peer range that is neither a range nor workspace: as `*`.
+const readPeers = (value, where, semver) => mapping(value, where, (range, here, name) => {
+  checkIdent(name, here)
+  const peer = text(range, here)
+  if (semver !== undefined && !peer.startsWith('workspace:') && !isRange(peer, semver)) {
+    throw new LockfileError(`${quote(peer)} is not a range, which yarn reads as "*"`, here)
+  }
+  return peer
+})
+
+// yarn does not lock a soft link's version; npm: and patch: locators repeat a hard one's.
+function readVersion(value, source, linkType, where) {
+  const version = text(value, where)
+  if (linkType === 'soft') {
+    if (version !== LOCAL) throw new LockfileError(`expected ${quote(LOCAL)}, which yarn writes for a soft link`, where)
+  } else if ((source.type === 'npm' || source.type === 'patch') && version !== source.version) {
+    throw new LockfileError(`${quote(version)} is not the version it resolves to, ${source.version}`, where)
+  }
+  return version
+}
+
+function readPackage(fields, where, { cacheKey, semver }) {
+  const resolutionAt = at(where, 'resolution')
+  const resolution = text(fields.resolution, resolutionAt)
+  const { name, source } = readResolution(resolution, resolutionAt)
+  const linkType = text(fields.linkType, at(where, 'linkType'))
+  const expected = linkTypeOf(source)
+  if (linkType !== expected) throw new LockfileError(`expected ${expected}, as yarn links a ${source.type} package`, at(where, 'linkType'))
+  const languageName = text(fields.languageName, at(where, 'languageName'))
+  const language = source.type === 'workspace' ? ['unknown'] : ['node', 'unknown']
+  if (!language.includes(languageName)) throw new LockfileError(`expected ${language.join(' or ')}`, at(where, 'languageName'))
+  if (fields.checksum !== undefined && linkType === 'soft') throw new LockfileError('a checksum, which yarn writes of what it fetches, not of a soft link', at(where, 'checksum'))
+  return {
+    name,
+    version: readVersion(fields.version, source, linkType, at(where, 'version')),
+    resolution,
+    source,
+    checksum: field(fields, 'checksum', where, (value, here) => readChecksum(value, here, cacheKey)),
+    languageName,
+    linkType,
+    conditions: field(fields, 'conditions', where, readConditions),
+    // Ranges until linkDependencies replaces them.
+    dependencies: readRanges(orEmpty(fields.dependencies), at(where, 'dependencies')),
+    peerDependencies: readPeers(orEmpty(fields.peerDependencies), at(where, 'peerDependencies'), semver),
+    dependenciesMeta: readMeta(orEmpty(fields.dependenciesMeta), at(where, 'dependenciesMeta')),
+    peerDependenciesMeta: readPeerMeta(orEmpty(fields.peerDependenciesMeta), at(where, 'peerDependenciesMeta')),
+    bin: readBin(orEmpty(fields.bin), at(where, 'bin')),
+  }
+}
+
+// `packages` by descriptor, an entry's descriptors sharing one object; `entries` each entry once; and
+// `resolved`, each resolution to its first key.
+export function readPackages(records, context) {
+  const packages = Object.create(null)
+  const resolved = new Map()
+  const entries = []
+  for (const { key, value } of records) {
+    const descriptors = readDescriptors(key)
+    const where = at('', descriptors[0])
+    record(value, where, FIELDS)
+    const pkg = { descriptors, ...readPackage(value, where, context) }
+    const other = resolved.get(pkg.resolution)
+    if (other !== undefined) throw new LockfileError(`resolves as ${quote(other)} does, which yarn writes as one entry, and reads as the last alone`, at(where, 'resolution'))
+    resolved.set(pkg.resolution, descriptors[0])
+    entries.push({ pkg, where })
+    for (const descriptor of descriptors) {
+      const here = at('', descriptor)
+      if (descriptor in packages) throw new LockfileError(`a key of the entry of ${quote(packages[descriptor].descriptors[0])} too`, here)
+      packages[descriptor] = pkg
+      checkDescriptor(descriptor, pkg, { semver: context.semver, where: here })
+    }
+  }
+  return { packages, entries, resolved }
+}
