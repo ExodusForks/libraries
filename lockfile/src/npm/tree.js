@@ -34,7 +34,7 @@ function readNode(location, entry, where) {
   return Object.assign(node, { kind: 'link', targetLocation: readLink(entry, where), target: undefined })
 }
 
-function place(node, nodes) {
+export function place(node, nodes) {
   const parent = nodes.get(node.parentLocation)
   if (parent === undefined) throw new LockfileError(`in the node_modules of ${quote(node.parentLocation)}, which the lockfile does not have`, node.where)
   if (parent.kind === 'link') throw new LockfileError(`in the node_modules of ${quote(node.parentLocation)}, a link, in which npm installs nothing`, node.where)
@@ -55,7 +55,7 @@ function link(node, nodes) {
 }
 
 // None out of the project's, which npm leaves to itself.
-function fsParentOf(node, nodes) {
+export function fsParentOf(node, nodes) {
   const segments = node.location.split('/')
   while (segments.pop() !== undefined && segments.at(-1) !== '..') {
     const parent = nodes.get(segments.join('/'))
@@ -69,6 +69,8 @@ export const resolveParent = (node) => node.parent ?? node.fsParent
 export const packageOf = (node) => (node.kind === 'link' ? node.target : node)
 
 export const directoryOf = (node) => node.location || '.'
+
+export const targetOf = (node) => (node.kind === 'link' ? `link:${directoryOf(node.target)}` : node.location)
 
 // Node#resolve.
 function resolve(node, name) {
@@ -142,12 +144,16 @@ function loadEdges(node, workspaces, legacyPeerDeps) {
   }
 }
 
-export function loadGraph(nodes, workspaces, legacyPeerDeps) {
-  for (const node of nodes.values()) if (node.kind !== 'link') loadEdges(node, workspaces, legacyPeerDeps)
+export function resolveEdges(nodes) {
   for (const node of nodes.values()) {
     for (const edge of node.edges.values()) {
       edge.to = resolve(node, edge.name)
       edge.to?.edgesIn.push(edge)
     }
   }
+}
+
+export function loadGraph(nodes, workspaces, legacyPeerDeps) {
+  for (const node of nodes.values()) if (node.kind !== 'link') loadEdges(node, workspaces, legacyPeerDeps)
+  resolveEdges(nodes)
 }

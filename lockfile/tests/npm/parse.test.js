@@ -4,7 +4,7 @@ import { LockfileError, parseNpmLockfile } from '../../npm.js'
 import { at } from '../../src/error.js'
 import { random } from '../random.js'
 import { semver } from '../yarn1/semver.js'
-import { BASE, BASE_V2, C, I, S1, edit, legacyEntries, parse, plain, registry, write } from './base.js'
+import { BASE, BASE_V2, C, I, S1, edit, legacyEntries, parse, plain, published, registry, write } from './base.js'
 
 // The small lockfile of base.js, and then one edit at a time, each refused
 // with a message that says where and why.
@@ -17,6 +17,8 @@ const refuses = (text, message, where, options) => assert.throws(() => parse(tex
 })
 
 const P = (location) => at('packages', location)
+// Where an entry of the tree for npm 6 is: `dependencies.t.dependencies.x`.
+const D = (...names) => names.reduce((where, name, index) => at(index === 0 ? where : at(where, 'dependencies'), name), 'dependencies')
 
 describe('the base lockfile', () => {
   const lock = parse(write(BASE))
@@ -289,10 +291,10 @@ describe('the syntax is npm\'s', () => {
 })
 
 describe('the lockfile npm writes, and no other', () => {
-  it('lockfileVersion 2 or 3 alone', () => {
-    refuses(edit((l) => (l.lockfileVersion = 1)), 'unsupported version: expected 2 or 3, found the number 1', 'lockfileVersion')
-    refuses(edit((l) => (l.lockfileVersion = 4)), 'unsupported version: expected 2 or 3, found the number 4', 'lockfileVersion')
-    refuses(edit((l) => (l.lockfileVersion = '3')), 'unsupported version: expected 2 or 3, found the string "3"', 'lockfileVersion')
+  it('lockfileVersion 1, 2 or 3 alone', () => {
+    refuses(edit((l) => (l.lockfileVersion = 4)), 'unsupported version: expected 1, 2 or 3, found the number 4', 'lockfileVersion')
+    refuses(edit((l) => (l.lockfileVersion = '3')), 'unsupported version: expected 1, 2 or 3, found the string "3"', 'lockfileVersion')
+    refuses(edit((l) => (l.lockfileVersion = 1)), 'unsupported field "packages"')
   })
 
   it('no other field above the packages', () => {
@@ -629,7 +631,6 @@ describe('the flags npm writes', () => {
 
 describe('a lockfile of version 2, with the tree again for npm 6', () => {
   const v2 = (change) => edit(change, BASE_V2)
-  const D = (...names) => names.reduce((where, name, index) => at(index === 0 ? where : at(where, 'dependencies'), name), 'dependencies')
 
   it('reads to the same as of version 3', () => {
     assert.deepEqual(plain(parse(write(BASE_V2))), { ...plain(parse(write(BASE))), lockfileVersion: 2 })
@@ -802,5 +803,107 @@ describe('anything else is refused, as a LockfileError', () => {
       }
     }
     assert.ok(read > 100, `only ${read} lockfiles were read`)
+  })
+})
+
+// BASE as a lockfile of version 1: the tree for npm 6 alone.
+const V1 = { name: 'base', version: '1.0.0', lockfileVersion: 1, requires: true, dependencies: BASE_V2.dependencies }
+const edit1 = (change) => edit(change, V1)
+
+describe('a lockfile of version 1', () => {
+  const lock = parse(write(V1))
+
+  it('reads to each package where npm installs it, and each link and its directory', () => {
+    assert.deepEqual(Object.keys(lock.packages), [
+      'node_modules/@s/o', 'node_modules/a', 'node_modules/b', 'node_modules/c', 'node_modules/dv', 'node_modules/e', 'node_modules/f',
+      'node_modules/my-q', 'node_modules/t', 'node_modules/t/node_modules/x', 'packages/ws/node_modules/b',
+    ])
+    assert.deepEqual(plain(lock.links), { 'node_modules/d': 'd', 'node_modules/ws': 'packages/ws' })
+    assert.deepEqual(plain(lock.importers.d.requires), { b: { spec: '*', target: 'node_modules/b' } })
+    assert.deepEqual(plain(lock.importers['packages/ws'].requires), { b: { spec: '^2.0.0', target: 'packages/ws/node_modules/b' } })
+    assert.deepEqual([lock.lockfileVersion, lock.name, lock.version], [1, 'base', '1.0.0'])
+  })
+
+  it('a name and a version of the registry alone, an alias\'s its own', () => {
+    assert.deepEqual([lock.packages['node_modules/my-q'].name, lock.packages['node_modules/my-q'].version], ['q', '1.0.0'])
+    for (const location of ['node_modules/e', 'node_modules/f', 'node_modules/t']) assert.deepEqual([lock.packages[location].name, lock.packages[location].version], [undefined, undefined], location)
+    assert.deepEqual(plain(lock.packages['node_modules/f'].resolution), { type: 'tarball', tarball: 'https://example.com/f.tgz', integrity: I })
+    assert.deepEqual(plain(lock.packages['node_modules/t/node_modules/x']), { name: 'x', version: '1.0.0', resolution: undefined, requires: {}, inBundle: true, dev: false, optional: false, devOptional: false, peer: false })
+  })
+
+  it('a repository by its URL, or by a shortcut as npm 6 writes it, saved by its ssh URL', () => {
+    const repo = { type: 'git', repo: 'git+ssh://git@github.com/user/e.git', commit: C }
+    assert.deepEqual(plain(lock.packages['node_modules/e'].resolution), repo)
+    assert.deepEqual(plain(parse(edit1((l) => (l.dependencies.e = { version: `github:user/e#${C}`, from: 'github:user/e#semver:^3.0.0' }))).packages['node_modules/e'].resolution), repo)
+  })
+
+  it('each requires met where npm looks, a range by a tarball, a repository or a directory taken as met', () => {
+    refuses(edit1((l) => delete l.dependencies.b), '"^1.0.0" is met by nothing where npm looks for "b", so npm would install it', `${D('a')}.requires.b`)
+    refuses(edit1((l) => (l.dependencies.a.requires.b = '^2.0.0')), '"^2.0.0" is not satisfied by "node_modules/b", 1.0.0, so npm would install another', `${D('a')}.requires.b`)
+    assert.equal(parse(edit1((l) => (l.dependencies.a.requires.f = '^4.0.0'))).packages['node_modules/a'].requires.f.target, 'node_modules/f')
+    assert.equal(parse(edit1((l) => (l.dependencies.a.requires.f = 'npm:f-pkg@^4.0.0'))).packages['node_modules/a'].requires.f.target, 'node_modules/f')
+    assert.equal(parse(edit1((l) => (l.dependencies.a.requires.e = 'github:user/e#semver:^3.0.0'))).packages['node_modules/a'].requires.e.target, 'node_modules/e')
+    assert.equal(parse(edit1((l) => (l.dependencies.a.requires.b = '^2.0.0')), { checkVersions: false }).packages['node_modules/a'].requires.b.target, 'node_modules/b')
+  })
+
+  // As npm 6 and npm 11.12.1 write a directory that asks for a directory and a tarball by a path.
+  it('a path from the directory that asks or, as npm 6 writes it, from the project; a tarball by either, refused', () => {
+    const asks = (requires, dependencies) => write({
+      name: 'p', version: '1.0.0', lockfileVersion: 1, requires: true,
+      dependencies: { local: { version: 'file:local', requires }, other: { version: 'file:other' }, ...dependencies },
+    })
+    for (const spec of ['file:other', 'file:../other']) assert.deepEqual(plain(parse(asks({ other: spec })).importers.local.requires), { other: { spec, target: 'link:other' } })
+    refuses(asks({ other: 'file:local/other' }), '"file:local/other" asks for a link to "local/local/other", and "node_modules/other" is one to "other", so npm would install another', `${D('local')}.requires.other`)
+    const child = { version: 'file:child-1.0.0.tgz', integrity: I }
+    assert.equal(parse(asks({ child: 'file:../child-1.0.0.tgz' }, { child })).packages['node_modules/child'].resolution.tarball, 'file:child-1.0.0.tgz')
+    assert.equal(parse(asks({}, { child, t: { version: 'file:t-1.0.0.tgz', integrity: I, requires: { child: 'file:child-1.0.0.tgz' } } })).packages['node_modules/t'].requires.child.target, 'node_modules/child')
+    for (const spec of ['file:child-1.0.0.tgz', 'file:../child-1.0.0.tgz']) {
+      refuses(asks({ child: spec }, { child: { ...child, version: spec } }),
+        `"${spec}" and the version of "node_modules/child" name one tarball from the project, as npm 6 writes them, and another from "local", as npm 7 and later do: the lockfile does not say which`, `${D('local')}.requires.child`)
+    }
+  })
+
+  it('where a package comes from, as npm writes it', () => {
+    refuses(edit1((l) => delete l.dependencies.b.integrity), 'expected an integrity, which npm checks the tarball with', D('b'))
+    refuses(edit1((l) => (l.dependencies.f.resolved = 'https://example.com/f.tgz')), 'npm writes none of a tarball', `${D('f')}.resolved`)
+    refuses(edit1((l) => (l.dependencies.e.version = 'git+ssh://git@github.com/user/e.git#main')), 'expected a full commit hash after the "#" of "git+ssh://git@github.com/user/e.git#main"', `${D('e')}.version`)
+    refuses(edit1((l) => (l.dependencies.d.version = 'file:./d')), 'expected "file:d", as npm writes a path', `${D('d')}.version`)
+    refuses(edit1((l) => (l.dependencies.b.version = 'latest')), '"latest" is not a version, or an alias\'s, as npm writes one', `${D('b')}.version`)
+  })
+
+  it('a bundled package in the tarball of the package it is under, and nowhere else', () => {
+    refuses(edit1((l) => (l.dependencies.b.bundled = true)), 'set, where nothing bundles it', `${D('b')}.bundled`)
+    refuses(edit1((l) => (l.dependencies.t.dependencies.x.integrity = I)), 'npm takes it from the tarball of "node_modules/t", and from nothing else', `${D('t', 'x')}.integrity`)
+  })
+
+  it('a directory written alike under each link to it, but for what npm leaves out, and none of the project or above it', () => {
+    refuses(edit1((l) => (l.dependencies.a.dependencies = { ws: { version: 'file:packages/ws' } })), 'written otherwise at dependencies.a.dependencies.ws, which npm reads into one with it', D('ws'))
+    assert.equal(parse(edit1((l) => (l.dependencies.a.dependencies = { ws: l.dependencies.ws }))).links['node_modules/a/node_modules/ws'], 'packages/ws')
+    const short = parse(edit1((l) => (l.dependencies.a.dependencies = { ws: { ...l.dependencies.ws, dependencies: undefined } })))
+    assert.equal(short.packages['packages/ws/node_modules/b'].version, '2.0.0')
+    refuses(edit1((l) => (l.dependencies.a.dependencies = { ws: { ...l.dependencies.ws, dependencies: { b: { ...l.dependencies.ws.dependencies.b, integrity: S1 } } } })),
+      'written otherwise at dependencies.a.dependencies.ws.dependencies.b, which npm reads into one with it', D('ws', 'b'))
+    for (const path of ['.', '..']) {
+      refuses(edit1((l) => (l.dependencies.self = { version: `file:${path}` })), `a link to "${path}", the project, a directory it is in or one in a node_modules, which is not supported`, `${D('self')}.version`)
+    }
+  })
+
+  it('names in one case in a node_modules', () => {
+    refuses(edit1((l) => (l.dependencies.B = l.dependencies.b)), 'in the folder of "node_modules/b" to npm, which takes names in one case', D('B'))
+  })
+
+  // Two directories that link each other from their own node_modules, as npm 11.12.1 writes them: under each link,
+  // the other's link written without what leads back to the directory above it.
+  it('two directories linked to each other, each written short of the link back', () => {
+    const a = { version: 'file:packages/a', requires: { b: 'file:../b' } }
+    const b = { version: 'file:packages/b', requires: { a: 'file:../a' } }
+    const cycle = {
+      name: 'cycle', version: '1.0.0', lockfileVersion: 1, requires: true,
+      dependencies: { a: published('a', '1.0.0'), b: published('b', '1.0.0'), x: { ...a, dependencies: { b } }, y: { ...b, dependencies: { a } } },
+    }
+    const { links, importers } = parse(write(cycle))
+    assert.deepEqual(plain(links), { 'node_modules/x': 'packages/a', 'packages/a/node_modules/b': 'packages/b', 'node_modules/y': 'packages/b', 'packages/b/node_modules/a': 'packages/a' })
+    assert.deepEqual(plain(importers['packages/b'].requires), { a: { spec: 'file:../a', target: 'link:packages/a' } })
+    refuses(write({ ...cycle, dependencies: { ...cycle.dependencies, y: { ...b, dependencies: { a: { ...a, requires: { b: '*' } } } } } }), 'written otherwise at dependencies.x, which npm reads into one with it', D('y', 'a'))
   })
 })

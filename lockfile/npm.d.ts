@@ -1,5 +1,5 @@
 /**
- * package-lock.json, as npm 7 to 12 write it
+ * package-lock.json, as npm 6 to 12 write it
  *
  * ```js
  * import { LockfileError, parseNpmLockfile } from '@preventive/lockfile/npm.js'
@@ -127,8 +127,52 @@ export interface NpmLockfile {
   links: Record<string, string>;
 }
 
+/** What a package of a lockfile of version 1 asks for: its dependencies and optional ones, peers left out */
+export interface NpmLegacyEdge {
+  spec: string;
+  /** Where npm finds it from the node that asks; undefined for what a directory out of the project asks for */
+  target: Target | undefined;
+}
+
+/** As written, npm 6 writing dev and optional alone; `devOptional` is also set where dev or optional is */
+export interface NpmLegacyFlags {
+  dev: boolean;
+  optional: boolean;
+  devOptional: boolean;
+  peer: boolean;
+}
+
+/** A directory a link leads to, whose package.json npm reads from disk */
+export interface NpmLegacyImporter extends NpmLegacyFlags {
+  /** Its dev dependencies too, where npm 7 or later wrote it */
+  requires: Record<string, NpmLegacyEdge>;
+}
+
+export interface NpmLegacyPackage extends NpmLegacyFlags {
+  /** Of a registry package or an alias; undefined for a tarball or a repository, whose package.json it has not */
+  name: string | undefined;
+  version: string | undefined;
+  /** Undefined for a package npm takes from the tarball of another, which bundles it */
+  resolution: NpmResolution | undefined;
+  requires: Record<string, NpmLegacyEdge>;
+  inBundle: boolean;
+}
+
+/** The tree alone: no package.json, so no dependencies of the project, nor any package's peers, bin, engines or scripts */
+export interface NpmLegacyLockfile {
+  lockfileVersion: 1;
+  name: string;
+  version: string | undefined;
+  /** By directory from the lockfile's: each a link leads to */
+  importers: Record<string, NpmLegacyImporter>;
+  /** By location: `node_modules/q`, `node_modules/a/node_modules/q` */
+  packages: Record<string, NpmLegacyPackage>;
+  /** By location, where each link there leads: a key of `importers` */
+  links: Record<string, string>;
+}
+
 /**
- * Read a package-lock.json of `lockfileVersion` 3, or 2
+ * Read a package-lock.json of `lockfileVersion` 3, 2 or 1
  *
  * Refuses what npm would not write, would read otherwise than other parsers, or would install otherwise
  * than the lockfile says: a package that does not say where it comes from, or with a shrinkwrap of its
@@ -136,9 +180,13 @@ export interface NpmLockfile {
  * overrides of package.json (a dependency one explains is refused where versions are checked), npm's
  * config but `legacyPeerDeps`, and whether a package's os, cpu, libc and engines take the host.
  *
+ * Of version 1, each `requires` is held to be met where npm looks, a range met by a tarball, a repository or a
+ * directory, of no version there, taken as met, and a path from what asks or, as npm 6 writes it, from the project;
+ * a tarball by a path that is either is refused. `legacyPeerDeps` and `npm` are not read.
+ *
  * @throws LockfileError; TypeError for bad arguments, and for `checkVersions` without `semver`
  */
-export function parseNpmLockfile(text: string, options?: NpmOptions): NpmLockfile;
+export function parseNpmLockfile(text: string, options?: NpmOptions): NpmLockfile | NpmLegacyLockfile;
 
 /** A refusal */
 export class LockfileError extends Error {
