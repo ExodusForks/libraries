@@ -1,13 +1,63 @@
 // The project's package.json files, which npm ci reads from disk in place
 // of the lockfile's entries, held to ask for exactly what those entries do.
 
+import { validRange } from '@preventive/upstream/semver.js'
 import { join } from '@preventive/vfs/path.js'
 import { DeptreeError, quote } from '../error.js'
-import { own } from '../manifest.js'
+import { isMapping, own } from '../manifest.js'
 import { checkRuns } from './compat.js'
 import { checkDevEngines } from './dev-engines.js'
 
 const where = (dir) => `manifests[${quote(dir)}]`
+
+// semver 7.8.4 (npm 11.17 on) reads `1.x.0` otherwise.
+export const WILDCARD = /(?:^|[^\w-])[*Xx]\.\d/u
+
+const NAME = /^(?:@[\dA-Za-z~-][\w.~-]*\/)?[\dA-Za-z~-][\w.~-]*$/u
+
+// The root's flat overrides for the lockfile reader, or undefined for none; `.` at the top npm passes over.
+export function overridesOf(manifests, host) {
+  const { overrides } = manifests.get('.')
+  const at = `${where('.')}.overrides`
+  if (overrides == null || (isMapping(overrides) && Object.keys(overrides).every((key) => key === '.'))) return undefined
+  if (!isMapping(overrides)) throw new DeptreeError('expected a mapping of names to specs, which npm reads otherwise', at)
+  if (host.reuse) throw new DeptreeError('overrides, which npm 10 applies otherwise than npm 11, are not supported with npm 10', at)
+  for (const [key, spec] of Object.entries(overrides)) {
+    if (key === '.') continue
+    const here = `${at}[${quote(key)}]`
+    if (typeof spec !== 'string') throw new DeptreeError('a nested override, which npm\'s releases apply otherwise, is not supported', here)
+    const index = key.indexOf('@', 1)
+    const name = index === -1 ? key : key.slice(0, index)
+    const range = index === -1 ? '' : key.slice(index + 1).trim()
+    if (name.length > 214 || !NAME.test(name)) throw new DeptreeError(`${quote(name)} is not a package name, which npm fails on`, here)
+    if (range !== '' && validRange(range) === null) throw new DeptreeError(`${quote(range)} is a range npm compares no version with, and fails on`, here)
+    const wild = [range, spec].find((part) => WILDCARD.test(part))
+    if (wild !== undefined) throw new DeptreeError(`${quote(wild)} has a wildcard before a number, which npm's releases read otherwise`, here)
+  }
+  return overrides
+}
+
+const REFERRED = ['devDependencies', 'optionalDependencies', 'dependencies', 'peerDependencies']
+const referred = (lists, name) => REFERRED.map((list) => ({ list, spec: isMapping(lists?.[list]) ? own(lists[list], name) : undefined })).find(({ spec }) => spec) ?? {}
+
+// npm reads a `$name` override's spec from package.json and the lockfile reader from the lockfile, which no edge
+// holds alike for a peer under legacy-peer-deps. A workspace's is read where the root has none.
+export function checkReferences(overrides, manifests, entries) {
+  const names = new Set(Object.values(overrides ?? {}).filter((spec) => typeof spec === 'string' && spec.startsWith('$')).map((spec) => spec.slice(1)))
+  const as = (spec) => (spec === undefined ? 'nothing' : quote(spec))
+  const projects = [['.', manifests.get('.')], ...[...manifests].filter(([dir]) => dir !== '.')]
+  for (const name of names) {
+    for (const [dir, manifest] of projects) {
+      const ours = referred(manifest, name)
+      const theirs = referred(entries[dir === '.' ? '' : dir], name)
+      if (ours.spec !== theirs.spec) {
+        const at = ours.list === undefined ? where(dir) : `${where(dir)}.${ours.list}[${quote(name)}]`
+        throw new DeptreeError(`asks for ${quote(name)} as ${as(ours.spec)}, and the lockfile as ${as(theirs.spec)}, and npm reads "$${name}" in the overrides from package.json`, at)
+      }
+      if (dir === '.' && ours.spec !== undefined) break
+    }
+  }
+}
 
 function specsOf(manifest, list, at) {
   const specs = manifest[list] ?? {}
@@ -104,9 +154,6 @@ function checkWorkspace(dir, manifest, importer) {
 
 export function checkManifests({ lockfile, manifests, settings, host, rootEdges }) {
   const root = manifests.get('.')
-  if (root.overrides != null && (typeof root.overrides !== 'object' || Object.keys(root.overrides).length > 0)) {
-    throw new DeptreeError('overrides, which change what npm asks for, are not supported', `${where('.')}.overrides`)
-  }
   if (host.allowScripts && root.allowScripts !== undefined) throw new DeptreeError('allowScripts, which npm reads for whose bins to link, is not supported', `${where('.')}.allowScripts`)
   checkDevEngines(root.devEngines, host, `${where('.')}.devEngines`)
   for (const [dir, importer] of Object.entries(lockfile.importers)) {

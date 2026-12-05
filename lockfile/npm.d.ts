@@ -15,6 +15,8 @@ export interface NpmSemver {
   valid(version: string, loose: boolean): string | null;
   validRange(range: string, loose: boolean): string | null;
   satisfies(version: string, range: string, loose: boolean): boolean;
+  /** Needed with `overrides` */
+  intersects?(range1: string, range2: string): boolean;
 }
 
 export interface NpmOptions {
@@ -29,6 +31,12 @@ export interface NpmOptions {
    * differ; without it, any one version's is. 11.6.1 and 11.6.2 are refused.
    */
   npm?: string;
+  /**
+   * The project's package.json `overrides`, which npm does not write into the lockfile, applied as npm 11.6.4 and
+   * later apply them; they need `checkVersions`, and nested ones or an `npm` before 11.6.4 are a TypeError. A
+   * dependency met or not by where npm reaches it from, or by npm's release, is refused.
+   */
+  overrides?: Record<string, string>;
 }
 
 /** A key of `packages`, or `link:` and where a link leads: a key of `importers`, or now and then of `packages` */
@@ -177,12 +185,12 @@ export interface NpmLegacyLockfile {
  * Refuses what npm would not write, would read otherwise than other parsers, or would install otherwise
  * than the lockfile says: a package that does not say where it comes from, or with a shrinkwrap of its
  * own, a dependency not met where npm finds it. What npm reads beside the lockfile is not read: the
- * overrides of package.json (a dependency one explains is refused where versions are checked), npm's
- * config but `legacyPeerDeps`, and whether a package's os, cpu, libc and engines take the host.
+ * overrides of package.json but as `overrides` gives them, npm's config but `legacyPeerDeps`, and whether a
+ * package's os, cpu, libc and engines take the host.
  *
  * Of version 1, each `requires` is held to be met where npm looks, a range met by a tarball, a repository or a
  * directory, of no version there, taken as met, and a path from what asks or, as npm 6 writes it, from the project;
- * a tarball by a path that is either is refused. `legacyPeerDeps` and `npm` are not read.
+ * a tarball by a path that is either is refused. `legacyPeerDeps` and `npm` are not read, and `overrides` refused.
  *
  * @throws LockfileError; TypeError for bad arguments, and for `checkVersions` without `semver`
  */

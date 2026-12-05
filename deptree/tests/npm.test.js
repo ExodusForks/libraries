@@ -371,10 +371,43 @@ describe('the project held to the lockfile', () => {
     await buildNpmTree(given({ lock: peer }))
   })
 
-  it('refused: overrides, acceptDependencies', async () => {
-    await refuses(given({ root: { ...ROOT, overrides: { b: '1.0.0' } } }), 'overrides, which change what npm asks for, are not supported', 'manifests["."].overrides')
+  it('the root\'s overrides, as npm 11 applies them', async () => {
+    // a asks for a b the overrides take past, as npm wrote it.
+    const lock = LOCK()
+    lock.packages['node_modules/a'].dependencies.b = '0.5.0'
+    const root = { ...ROOT, overrides: { 'b@0': '^1.0.0', 'b@<0.1.0': '0.1.0' } }
+    await refuses(given({ lock }), '"0.5.0" is not satisfied by "node_modules/b", 1.0.0, so npm would install another', 'packages["node_modules/a"].dependencies.b', LockfileError)
     stubRegistry(TARBALLS)
+    assert.deepEqual(listing((await buildNpmTree(given({ lock, root }))).vfs), NPM_11)
+    await refuses(given({ lock, root, host: NPM10 }), 'overrides, which npm 10 applies otherwise than npm 11, are not supported with npm 10', 'manifests["."].overrides')
     await buildNpmTree(given({ root: { ...ROOT, overrides: {} } }))
+    await buildNpmTree(given({ root: { ...ROOT, overrides: { '.': '1.0.0' } }, host: NPM10 }))
+    // npm 11.14 and later pass them on to a workspace at times, where a@2.0.0 meets none.
+    const ref = { ...ROOT, overrides: { a: '$a' } }
+    await buildNpmTree(given({ root: ref }))
+    await refuses(given({ root: ref, host: { ...HOST, npm: '11.14.0' } }), '"^2.0.0" is met without an override and not by the override "a", either of which npm may apply by where it reaches the package from or by its release, which is not followed here', 'packages["packages/w"].dependencies.a', LockfileError)
+    // Under legacy-peer-deps no edge holds a peer `$q` reads to package.json; a workspace's counts where the root has none.
+    const peers = (lockRoot, ownRoot, lockWorkspace, ownWorkspace) => {
+      const peered = LOCK()
+      peered.packages[''].peerDependencies = lockRoot && { q: lockRoot }
+      peered.packages['packages/w'].peerDependencies = lockWorkspace && { q: lockWorkspace }
+      const project = { ...ROOT, peerDependencies: ownRoot && { q: ownRoot }, overrides: { b: '$q' } }
+      return given({ lock: peered, root: project, workspace: { ...WORKSPACE, peerDependencies: ownWorkspace && { q: ownWorkspace } }, npmrc: 'legacy-peer-deps=true\n' })
+    }
+    await refuses(peers('1.0.0', '^1.0.0'), 'asks for "q" as "^1.0.0", and the lockfile as "1.0.0", and npm reads "$q" in the overrides from package.json', 'manifests["."].peerDependencies["q"]')
+    await buildNpmTree(peers('^1.0.0', '^1.0.0', '^1.0.0', '2.0.0'))
+    await refuses(peers(undefined, undefined, '^1.0.0', '2.0.0'), 'asks for "q" as "2.0.0", and the lockfile as "^1.0.0", and npm reads "$q" in the overrides from package.json', 'manifests["packages/w"].peerDependencies["q"]')
+  })
+
+  it('refused: overrides npm reads otherwise or fails on, acceptDependencies', async () => {
+    const at = (overrides, message, key) => refuses(given({ root: { ...ROOT, overrides } }), message, `manifests["."].overrides${key === undefined ? '' : `[${JSON.stringify(key)}]`}`)
+    await at('1.0.0', 'expected a mapping of names to specs, which npm reads otherwise')
+    await at({ b: { '.': '1.0.0' } }, 'a nested override, which npm\'s releases apply otherwise, is not supported', 'b')
+    await at({ '.b': '1.0.0' }, '".b" is not a package name, which npm fails on', '.b')
+    await at({ 'b@latest': '1.0.0' }, '"latest" is a range npm compares no version with, and fails on', 'b@latest')
+    await at({ 'b@1.x.0': '1.0.0' }, '"1.x.0" has a wildcard before a number, which npm\'s releases read otherwise', 'b@1.x.0')
+    await at({ b: '1.x.0' }, '"1.x.0" has a wildcard before a number, which npm\'s releases read otherwise', 'b')
+    await refuses(given({ root: { ...ROOT, overrides: { a: '^2.0.0' } } }), '"^1.0.0" is overridden by "a" as "^2.0.0", and npm refuses to override what the project asks for itself', 'packages[""].dependencies.a', LockfileError)
     await refuses(given({ workspace: { ...WORKSPACE, acceptDependencies: {} } }), 'acceptDependencies, which npm reads otherwise for devDependencies, is not supported', 'manifests["packages/w"].acceptDependencies')
   })
 })
