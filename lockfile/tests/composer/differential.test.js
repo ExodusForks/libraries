@@ -178,7 +178,7 @@ describe('against Composer', { skip: !hasComposer() && 'no php, or no Composer p
       // json_encode of the objects PHP decodes keeps `{}` and an object of
       // keys 0 to n, which Composer, of the arrays it decodes, writes back
       // as `[]` and as a list: refused here.
-      if (error !== undefined && /an empty object|keys 0 to/u.test(error)) continue
+      if (error !== undefined && /\[\]?,?", as Composer writes it, found ".*\{\}?,?" at line/u.test(error)) continue
       assert.equal(error === undefined, results[index].value === true, `${JSON.stringify(text)}: ${error}`)
       if (error === undefined) both++
     }
@@ -297,7 +297,7 @@ describe('against Composer', { skip: !hasComposer() && 'no php, or no Composer p
     // reference it would not install either.
     const DELIBERATE = [
       /^aliases\[0\]/u, /is not a version Composer locks a package at/u, /\.(?:source|dist)\.type: expected/u, /dist\.shasum: /u,
-      /is not an http\(s\) URL/u, /fetches nothing/u, /starts with "-"/u, /mirrors/u, /an empty object, which Composer writes as/u,
+      /is not an http\(s\) URL/u, /fetches nothing/u, /starts with "-"/u, /mirrors/u, /\[\],?", as Composer writes it, found ".*\{\},?" at line/u,
       /expected a sequence, found a mapping/u, /is not a URL \w+ fetches from/u, /an absolute path/u, /not a relative path in normal form/u, /is a URL, of [\d+.A-Za-z-]+:, and not a path/u,
       /not a branch or tag name git takes/u, /is not a package name/u, /\.suggest: expected a mapping, found a sequence/u,
     ]

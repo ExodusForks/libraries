@@ -1,9 +1,8 @@
-// composer.lock as Composer writes it: json_encode, pretty, slashes and Unicode
-// unescaped, in the indentation 2.6 and later keep. JSON.parse takes more, and
-// reads some of it otherwise.
+// composer.lock as Composer writes it, and composer.json as json_decode reads it, by JSON.parse, which keeps a
+// key given twice as the last in the first's place, as PHP does, but puts a key that reads as an integer first.
 
-import { LockfileError, at, attempt, quote } from '../error.js'
-import { fail as failAt, jsonLayout, take } from '../lines.js'
+import { LockfileError, at, quote, raise } from '../error.js'
+import { jsonLayout, parseJson, unwritten } from '../lines.js'
 import { isMapping } from '../shape.js'
 import { fitsLong } from './php.js'
 
@@ -11,69 +10,22 @@ import { fitsLong } from './php.js'
 // json_encode write deeper.
 const DEPTH = 511
 
-// Each object's keys in the file's order, which a record does not keep for
-// a key that reads as an integer.
-const ORDER = new WeakMap()
+// Held to before JSON.parse with a reviver, which recurses, and overflows the stack some thousands deep.
+function tooDeep(value, depth) {
+  if (typeof value !== 'object' || value === null) return false
+  return depth === DEPTH || Object.values(value).some((item) => tooDeep(item, depth + 1))
+}
 
-export const keysOf = (record) => ORDER.get(record) ?? Object.keys(record)
+// What PHP reads as an integer, not a double.
+const isLong = (source) => /^-?\d+$/u.test(source) && fitsLong(BigInt(source))
 
-// readObject takes `{}` at the top alone.
-export const isEmptyObject = (value) => isMapping(value) && keysOf(value).length === 0
+// JSON.parse and JSON.stringify put a key that reads as an integer first, where PHP keeps its place: a Map's keys
+// go through them led by a lone surrogate. Outside a string, a quote starts one.
+const TOKEN = /"(?:[^"\\]|\\.)*"(\s*:)?|[[{]|[\]}]/gu
+const KEYED = '\uDFFF'
 
 // The keys 0 to n, in order, which PHP writes as a list.
-const isList = (keys) => keys.every((key, index) => key === String(index))
-
-const lineOf = (text, pos) => {
-  let line = 1
-  for (let end = text.indexOf('\n'); end !== -1 && end < pos; end = text.indexOf('\n', end + 1)) line++
-  return line
-}
-
-const fail = (src, detail, pos = src.pos) => failAt(detail, lineOf(src.text, pos) - 1)
-
-function found(src) {
-  const { text, pos } = src
-  if (pos >= text.length) return 'the end of the file'
-  if (text[pos] === '\n') return 'an LF line end'
-  if (text.startsWith('\r\n', pos)) return 'a CRLF line end'
-  const end = text.indexOf('\n', pos)
-  return quote(text.slice(pos, end === -1 ? text.length : text[end - 1] === '\r' ? end - 1 : end))
-}
-
-// `what` is described only where it is not there, as it is not most of
-// the time.
-function expect(src, literal, what) {
-  if (!src.text.startsWith(literal, src.pos)) throw fail(src, `expected ${what()}, as Composer writes it, found ${found(src)}`)
-  src.pos += literal.length
-}
-
-function newline(src, depth) {
-  src.lines[depth] ??= `${src.eol}${src.indent.repeat(depth)}`
-  expect(src, src.lines[depth], () => (depth === 0 ? 'a line end' : `a line end and ${depth === 1 ? '' : `${depth} times `}${quote(src.indent)} of indentation`))
-}
-
-// A string as json_encode writes it, which JSON.stringify does too but for
-// U+2028 and U+2029, which PHP escapes.
-const phpString = (value) => JSON.stringify(value).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
-
-function readString(src) {
-  const { text, pos } = src
-  if (text[pos] !== '"') throw fail(src, `expected a string, found ${found(src)}`)
-  let end = pos + 1
-  while (end < text.length && text[end] !== '"' && text[end] !== '\n') end += text[end] === '\\' ? 2 : 1
-  if (text[end] !== '"') throw fail(src, 'a string with no closing quote')
-  const raw = text.slice(pos, end + 1)
-  src.pos = end + 1
-  if (!ESCAPED.test(raw)) return raw.slice(1, -1)
-  const value = attempt(() => JSON.parse(raw), () => {
-    throw fail(src, `${quote(raw)} is not a string as JSON writes it`, pos)
-  })
-  if (!value.isWellFormed()) throw fail(src, `${quote(raw)} escapes a lone surrogate, which PHP does not read`, pos)
-  if (phpString(value) !== raw) throw fail(src, `${quote(raw)} is not written as Composer writes it, ${quote(phpString(value))}`, pos)
-  return value
-}
-
-const ESCAPED = /[\\\p{Cc}\u2028\u2029\p{Cs}]/u
+const isList = (entries) => entries.every(([key], index) => key === String(index))
 
 // As json_encode writes a double: the shortest digits that read back the same,
 // as php_gcvt lays them out at a precision of 17, and no `.0` for a whole one.
@@ -89,169 +41,60 @@ export function phpFloat(value) {
   return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`
 }
 
-const NUMBER = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/uy
+const lone = (raw) => new LockfileError(`${quote(raw)} escapes a lone surrogate, which PHP does not read`)
 
-// What PHP reads as an integer, not a double.
-const isLong = ([raw, fraction, exponent]) => fraction === undefined && exponent === undefined && fitsLong(BigInt(raw))
-
-// Either is written back in one way alone. An integer is a number, or a bigint
-// past what a number holds exactly, as TOML's are.
-function readNumber(src) {
-  const match = take(src, NUMBER)
-  if (match === null) throw fail(src, `expected a value, found ${found(src)}`)
-  const [raw] = match
-  const integer = isLong(match)
-  const value = Number(raw)
-  if (!Number.isFinite(value)) throw fail(src, `${raw} is past what PHP reads as a number`)
-  const written = integer ? BigInt(raw).toString() : phpFloat(value)
-  if (written !== raw) throw fail(src, `${raw} is not written as Composer writes it, ${written}`)
-  return integer && !Number.isSafeInteger(value) ? BigInt(raw) : value
-}
-
-const LITERALS = [['true', true], ['false', false], ['null', null]]
-
-function readLiteral(src) {
-  const literal = LITERALS.find(([word]) => src.text.startsWith(word, src.pos))
-  if (literal !== undefined) src.pos += literal[0].length
-  return literal
-}
-
-function readValue(src, depth) {
-  const char = src.text[src.pos]
-  if (char === '{') return readObject(src, depth)
-  if (char === '[') return readArray(src, depth)
-  if (char === '"') return readString(src)
-  const literal = readLiteral(src)
-  return literal === undefined ? readNumber(src) : literal[1]
-}
-
-function open(src, depth) {
-  if (depth === DEPTH) throw fail(src, `nested more than ${DEPTH} deep, which PHP does not read`)
-  src.pos++
-}
-
-// PHP writes an empty array as `[]`, but at the top Composer 2.8 and later
-// write `{}` of three.
-function readObject(src, depth) {
-  const start = src.pos
-  open(src, depth)
+// An integer, by its text, so that -0 is 0, is a number, or a bigint past what a number holds exactly, as
+// TOML's are; an object a mapping with a null prototype, so a key is only ever a key.
+function revive(key, value, { source }) {
+  if (typeof value === 'string' && !value.isWellFormed()) throw lone(source)
+  if (typeof value === 'number') {
+    if (!isLong(source)) return Number.isFinite(value) ? value : raise(`${source} is past what PHP reads as a number`)
+    const long = BigInt(source)
+    return Number.isSafeInteger(Number(long)) ? Number(long) : long
+  }
+  if (!isMapping(value)) return value
   const record = Object.create(null)
-  if (src.text[src.pos] === '}') {
-    if (depth !== 1) throw fail(src, 'an empty object, which Composer writes as "[]"', start)
-    src.pos++
-    return record
+  for (const [name, item] of Object.entries(value)) {
+    if (!name.isWellFormed()) throw lone(JSON.stringify(name))
+    record[name] = item
   }
-  const lines = new Map()
-  for (let more = true; more;) {
-    newline(src, depth + 1)
-    const line = src.pos
-    const key = readString(src)
-    if (lines.has(key)) throw fail(src, `${quote(key)} is a key at line ${lineOf(src.text, lines.get(key))} too`, line)
-    lines.set(key, line)
-    expect(src, ': ', () => `": " after ${quote(key)}`)
-    record[key] = readValue(src, depth + 1)
-    more = src.text[src.pos] === ','
-    if (more) src.pos++
-  }
-  newline(src, depth)
-  expect(src, '}', () => '"}"')
-  const keys = [...lines.keys()]
-  if (isList(keys)) throw fail(src, `an object of the keys 0 to ${keys.length - 1}, which Composer writes as a list`, start)
-  ORDER.set(record, keys)
   return record
-}
-
-function readArray(src, depth) {
-  open(src, depth)
-  const items = []
-  if (src.text[src.pos] === ']') {
-    src.pos++
-    return items
-  }
-  for (let more = true; more;) {
-    newline(src, depth + 1)
-    items.push(readValue(src, depth + 1))
-    more = src.text[src.pos] === ','
-    if (more) src.pos++
-  }
-  newline(src, depth)
-  expect(src, ']', () => '"]"')
-  return items
 }
 
 const CONFLICT = /^<<<<<<< /mu
 
+// Read where Composer writes back what it decodes of the text as it is, in the indentation 2.6 and later keep.
 export function readJson(text) {
   const conflict = CONFLICT.exec(text)
-  if (conflict !== null) throw new LockfileError(`a merge conflict at line ${lineOf(text, conflict.index)}, which Composer reads as a lockfile of no content-hash where its sides differ in that alone`)
+  if (conflict !== null) throw new LockfileError(`a merge conflict at line ${text.slice(0, conflict.index).split('\n').length}, which Composer reads as a lockfile of no content-hash where its sides differ in that alone`)
   const [eol, indent] = jsonLayout(text, 'Composer')
-  const src = { text, pos: 0, eol, indent, lines: [] }
-  const value = readObject(src, 0)
-  newline(src, 0)
-  if (src.pos !== text.length) throw fail(src, `expected the end of the file after the last "}", found ${found(src)}`)
+  if (tooDeep(parseJson(text), 0)) throw new LockfileError(`nested more than ${DEPTH} deep, which PHP does not read`)
+  const value = JSON.parse(text, revive)
+  const written = `${encodeJson(value, indent)}\n`.replaceAll('\n', eol)
+  if (written !== text) throw unwritten(text.split('\n'), written.split('\n'), 'Composer')
   return value
 }
 
-// composer.json as json_decode reads it: of a key given twice the last, in the
-// first's place; an object a Map, as the schema tells it from an array.
-const SPACE = /[ \t\n\r]*/uy
-
-const skip = (src) => take(src, SPACE)
-
-const syntax = (src, detail) => new LockfileError(`not JSON as PHP reads it: ${detail} at line ${lineOf(src.text, src.pos)}`, src.where)
-
-function decodeString(src) {
-  const { text, pos } = src
-  let end = pos + 1
-  while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1
-  if (end >= text.length) throw syntax(src, 'a string with no closing quote')
-  const value = attempt(() => JSON.parse(text.slice(pos, end + 1)), () => {
-    throw syntax(src, `${quote(text.slice(pos, end + 1))} is not a string`)
+// An object a Map, as the schema tells it from an array.
+export function decodeJson(text, where) {
+  const refused = (detail) => new LockfileError(`not JSON as PHP reads it: ${detail}`, where)
+  parseJson(text, where)
+  // Every string, and the depth, held to here, where JSON.parse keeps no value of a key given again.
+  let depth = 0
+  const keyed = text.replaceAll(TOKEN, (token, colon) => {
+    if (token === '[' || token === '{') {
+      if (++depth > DEPTH) throw refused(`nested more than ${DEPTH} deep`)
+    } else if (token === ']' || token === '}') depth--
+    else if (!JSON.parse(colon === undefined ? token : token.slice(0, -colon.length)).isWellFormed()) throw refused('a lone surrogate, which is not UTF-8')
+    return colon === undefined ? token : `"${KEYED}${token.slice(1)}`
   })
-  if (!value.isWellFormed()) throw syntax(src, 'a lone surrogate, which is not UTF-8')
-  src.pos = end + 1
+  const value = JSON.parse(keyed, (key, item, { source }) => {
+    if (typeof item === 'number') return isLong(source) ? BigInt(source) : item
+    return isMapping(item) ? new Map(Object.entries(item).map(([name, each]) => [name.slice(1), each])) : item
+  })
+  const infinite = findInfinite(value, where)
+  if (infinite !== undefined) throw new LockfileError('a number past what a double holds, which Composer refuses of the file', infinite)
   return value
-}
-
-function decodeValue(src, depth) {
-  skip(src)
-  const char = src.text[src.pos]
-  if (char === '{' || char === '[') {
-    if (depth === DEPTH) throw syntax(src, `nested more than ${DEPTH} deep`)
-    const object = char === '{'
-    const close = object ? '}' : ']'
-    const items = object ? new Map() : []
-    src.pos++
-    skip(src)
-    if (src.text[src.pos] === close) {
-      src.pos++
-      return items
-    }
-    for (;;) {
-      if (object) {
-        skip(src)
-        if (src.text[src.pos] !== '"') throw syntax(src, `expected a key, found ${found(src)}`)
-        const key = decodeString(src)
-        skip(src)
-        if (src.text[src.pos] !== ':') throw syntax(src, `expected ":", found ${found(src)}`)
-        src.pos++
-        items.set(key, decodeValue(src, depth + 1))
-      } else {
-        items.push(decodeValue(src, depth + 1))
-      }
-      skip(src)
-      const next = src.text[src.pos]
-      if (next !== close && next !== ',') throw syntax(src, `expected "," or ${quote(close)}, found ${found(src)}`)
-      src.pos++
-      if (next === close) return items
-    }
-  }
-  if (char === '"') return decodeString(src)
-  const literal = readLiteral(src)
-  if (literal !== undefined) return literal[1]
-  const match = take(src, NUMBER)
-  if (match === null) throw syntax(src, `expected a value, found ${found(src)}`)
-  return isLong(match) ? BigInt(match[0]) : Number(match[0])
 }
 
 // PHP reads it as INF, which json_encode refuses, and with it Composer's schema
@@ -265,37 +108,24 @@ function findInfinite(value, where) {
   }
 }
 
-export function decodeJson(text, where) {
-  const src = { text, pos: 0, where }
-  const value = decodeValue(src, 0)
-  skip(src)
-  if (src.pos !== text.length) throw syntax(src, `expected the end of the file, found ${found(src)}`)
-  const infinite = findInfinite(value, where)
-  if (infinite !== undefined) throw new LockfileError('a number past what a double holds, which Composer refuses of the file', infinite)
-  return value
-}
+// Each UTF-16 unit escaped, as json_encode writes all but ASCII with no flags.
+const escape = (char) => char.split('').map((unit) => `\\u${unit.codePointAt(0).toString(16).padStart(4, '0')}`).join('')
 
-const unicode = (unit) => `\\u${unit.toString(16).padStart(4, '0')}`
-
-function escapeUnicode(text) {
-  let out = ''
-  for (const char of text) {
-    const code = char.codePointAt(0)
-    if (code < 0x80) out += char
-    else if (code < 0x1_00_00) out += unicode(code)
-    else out += unicode(0xD8_00 + ((code - 0x1_00_00) >> 10)) + unicode(0xDC_00 + ((code - 0x1_00_00) & 0x3_FF))
-  }
-  return out
-}
-
-// json_encode with no flags, of what decodeJson reads.
-export function encodeJson(value) {
-  if (value === null || typeof value === 'boolean') return String(value)
-  if (typeof value === 'bigint') return value.toString()
-  if (typeof value === 'number') return phpFloat(value)
-  if (typeof value === 'string') return escapeUnicode(JSON.stringify(value).replaceAll('/', '\\/'))
-  if (Array.isArray(value)) return `[${value.map(encodeJson).join(',')}]`
-  const keys = [...value.keys()]
-  if (isList(keys)) return `[${[...value.values()].map(encodeJson).join(',')}]`
-  return `{${keys.map((key) => `${encodeJson(key)}:${encodeJson(value.get(key))}`).join(',')}}`
+// json_encode of what PHP decodes as arrays: an empty one as `[]`, and one of the keys 0 to n as a list. With no
+// flags; or with `indent`, as Composer writes a lockfile: pretty, slashes and Unicode unescaped, and an empty
+// mapping in the top one as `{}`, as 2.8 and later write three. A Map's keys are written in its order.
+export function encodeJson(value, indent) {
+  const json = JSON.stringify(value, function replace(key, item) {
+    if (typeof item === 'bigint') return JSON.rawJSON(String(item))
+    if (typeof item === 'number') return JSON.rawJSON(phpFloat(item))
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) return item
+    const entries = item instanceof Map ? [...item] : Object.entries(item)
+    if (entries.length === 0) return indent !== undefined && this === value ? {} : []
+    if (isList(entries)) return entries.map(([, each]) => each)
+    return item instanceof Map ? Object.fromEntries(entries.map(([name, each]) => [`${KEYED}${name}`, each])) : item
+  }, indent === undefined ? undefined : ' ')
+  // Only a string holds these, a slash or a lone surrogate, which only leads a Map's key; JSON.stringify writes at
+  // most 10 characters of indentation.
+  if (indent !== undefined) return json.replaceAll(/^ +/gmu, (spaces) => indent.repeat(spaces.length)).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
+  return json.replaceAll('"\\udfff', '"').replaceAll('/', '\\/').replaceAll(/[\u0080-\u{10FFFF}]/gu, escape)
 }

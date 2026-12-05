@@ -1,7 +1,7 @@
 import { LockfileError, at, quote } from '../error.js'
 import { boolean, checkOptions, isMapping, kind, mapping, record, refuse, sequence, string } from '../shape.js'
-import { isEmptyObject, readJson } from './json.js'
-import { entriesOf, isPlatform, ordered, plain, readConstraint, readPackage, readVersion, sortedKeys } from './package.js'
+import { readJson } from './json.js'
+import { isPlatform, ordered, plain, readConstraint, readPackage, readVersion, sortedKeys } from './package.js'
 import { compareBytes, lower } from './php.js'
 import { STABILITIES, resolve } from './pool.js'
 import { readComposerJson } from './root.js'
@@ -25,6 +25,8 @@ const PLUGIN_APIS = ['2.0.0', '2.1.0', '2.2.0', '2.3.0', '2.6.0', '2.9.0']
 // The three Composer 2.8 and later write as `{}` where empty, and as `[]`
 // before; and sort the stability flags of.
 const EMPTIES = ['stability-flags', 'platform', 'platform-dev']
+
+const isEmptyObject = (value) => isMapping(value) && Object.keys(value).length === 0
 
 function readPluginApi(value) {
   const where = 'plugin-api-version'
@@ -77,7 +79,7 @@ function readStabilityFlags(value, sorted) {
     const stability = names.find(([, each]) => each === number)
     if (stability === undefined) throw refuse(`one of ${Object.values(STABILITIES).join(', ')}`, number, here)
     return stability[0]
-  }, entriesOf)
+  })
 }
 
 // Locker parses these as of a root at 1.0.0.
@@ -85,7 +87,7 @@ const readPlatform = (value, where) => mapping(map(value, where), where, (constr
   if (!isPlatform(name) || lower(name) !== name) throw new LockfileError(`${quote(name)} is not a platform package's name in lowercase, as Composer writes one`, here)
   readConstraint(constraint, here, '1.0.0')
   return constraint
-}, entriesOf)
+})
 
 // config.platform, as PlatformRepository takes it.
 function readOverrides(value) {
@@ -104,7 +106,7 @@ function readOverrides(value) {
     if (version !== false && (typeof version !== 'string' || normalize(plain(version, here)) === undefined)) throw refuse('a version, or false', version, here)
     if (lowered === 'php' && version === false) throw new LockfileError('false, which Composer refuses of php, as it cannot be missing', here)
     return version
-  }, entriesOf)
+  })
 }
 
 function readList(doc, key) {
@@ -126,14 +128,14 @@ const ALIAS = ['package', 'version', 'alias', 'alias_normalized']
 
 // LockTransaction::getAliases. Its version may be a branch alias's, or of
 // `a || b as c` that took a, which Locker aliases the package by anyway.
-function readAliases(value, byName) {
+function readAliases(value, names) {
   const where = 'aliases'
   return sequence(value, where).map((item, index) => {
     const here = `${where}[${index}]`
     ordered(item, here, ALIAS)
     for (const key of ALIAS) if (item[key] === undefined) throw new LockfileError(`expected ${key}`, here)
     const name = string(item.package, at(here, 'package'))
-    if (!byName.has(name)) throw new LockfileError(`${quote(name)} is not a package in the lockfile, by its name in lowercase`, at(here, 'package'))
+    if (!names.has(name)) throw new LockfileError(`${quote(name)} is not a package in the lockfile, by its name in lowercase`, at(here, 'package'))
     if (index > 0 && compareBytes(value[index - 1].package, name) > 0) throw new LockfileError(`out of the order Composer sorts aliases in, by package, after ${quote(value[index - 1].package)}`, here)
     const version = string(item.version, at(here, 'version'))
     if (readVersion(version, at(here, 'version')) !== version) throw new LockfileError(`${quote(version)} is not a version normalized, as Composer writes it`, at(here, 'version'))
@@ -162,8 +164,7 @@ export function parseComposerLock(text, options = {}) {
     }
   }
   checkSorted(items)
-  const byName = new Map(items.map(({ pkg }) => [lower(pkg.name), pkg]))
-  const aliases = readAliases(doc.aliases, byName)
+  const aliases = readAliases(doc.aliases, new Set(items.map(({ pkg }) => lower(pkg.name))))
   const resolved = resolve(items, aliases, minimumStability, stabilityFlags, root)
   const packages = Object.create(null)
   for (const [{ pkg }, { require, aliases: own }] of resolved) {

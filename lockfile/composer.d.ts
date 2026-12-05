@@ -5,8 +5,8 @@
  * import { LockfileError, parseComposerLock } from '@preventive/lockfile/composer.js'
  * ```
  *
- * Every Record has a null prototype, and is in the file's order but for a key that reads as an integer,
- * which JavaScript puts first.
+ * Every Record has a null prototype, and is in the file's order: a lockfile with a key that reads as an
+ * integer anywhere but where JavaScript puts it, first and in ascending order, is refused.
  *
  * @module @preventive/lockfile/composer.js
  */
